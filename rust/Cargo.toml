@@ -78,8 +78,8 @@ serde_with = "3.12"
 sha2 = "0.10"
 sha2-const-stable = "0.1"
 solana-clock = "3.0"
-solana-commitment-config = "3.1"
-solana-compute-budget-interface = "3.0"
+solana-commitment-config = "~3.1"
+solana-compute-budget-interface = "~3.0"
 solana-instruction = { version = "3.4", default-features = false, features = [
   "std",
 ] }
