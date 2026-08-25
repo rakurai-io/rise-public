@@ -37,6 +37,7 @@ pub mod discriminants;
 pub mod escrow;
 pub mod global_config;
 pub mod global_trader_index;
+pub mod l2_orderbook;
 pub mod multi_arena;
 mod multi_arena_tree;
 pub mod orderbook;
@@ -61,6 +62,7 @@ pub mod prelude {
     pub use super::escrow::*;
     pub use super::global_config::*;
     pub use super::global_trader_index::*;
+    pub use super::l2_orderbook::*;
     pub use super::multi_arena::*;
     pub use super::orderbook::*;
     pub use super::pda::*;
