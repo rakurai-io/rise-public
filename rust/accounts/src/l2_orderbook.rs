@@ -12,6 +12,13 @@ use crate::orderbook::Orderbook;
 use crate::orderbook::OrderbookEntryRef;
 use crate::spline_collection::{Spline, SplineCollection, TickRegion};
 
+/// Raw aggregated price levels keyed by tick, valued by base lots.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct L2LevelMaps {
+    pub bids: BTreeMap<u64, u64>,
+    pub asks: BTreeMap<u64, u64>,
+}
+
 /// A single aggregated price level in an L2 orderbook.
 #[derive(Debug, Clone, PartialEq)]
 pub struct L2BookLevel {
@@ -36,13 +43,12 @@ pub fn market_calculator(
     MarketCalculator::new(base_lot_decimals, tick_size)
 }
 
-/// Aggregates FIFO resting orders and enabled spline regions into an L2 book.
+/// Aggregates FIFO resting orders and enabled spline regions into level maps.
 pub fn build_l2_orderbook(
     orderbook: &Orderbook<'_>,
     splines: Option<&SplineCollection<'_>>,
-    calc: &MarketCalculator,
     current_slot: u64,
-) -> L2Book {
+) -> L2LevelMaps {
     let mut bid_levels: BTreeMap<u64, u64> = BTreeMap::new();
     let mut ask_levels: BTreeMap<u64, u64> = BTreeMap::new();
 
@@ -62,9 +68,19 @@ pub fn build_l2_orderbook(
         }
     }
 
-    L2Book {
-        bids: levels_to_vec(&bid_levels, calc, true),
-        asks: levels_to_vec(&ask_levels, calc, false),
+    L2LevelMaps {
+        bids: bid_levels,
+        asks: ask_levels,
+    }
+}
+
+impl L2LevelMaps {
+    /// Converts raw tick/lot level maps into an [`L2Book`] with USD prices and base units.
+    pub fn to_l2_book(&self, calc: &MarketCalculator) -> L2Book {
+        L2Book {
+            bids: levels_to_vec(&self.bids, calc, true),
+            asks: levels_to_vec(&self.asks, calc, false),
+        }
     }
 }
 
