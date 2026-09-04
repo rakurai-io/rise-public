@@ -74,6 +74,32 @@ pub fn build_l2_orderbook(
     }
 }
 
+/// Aggregates FIFO resting orders and enabled spline regions from owned account views.
+#[cfg(feature = "serde")]
+pub fn build_orderbook_levels(
+    orderbook: &crate::owned::Orderbook,
+    splines: Option<&crate::owned::SplineCollection>,
+    current_slot: u64,
+) -> L2LevelMaps {
+    let mut bid_levels: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut ask_levels: BTreeMap<u64, u64> = BTreeMap::new();
+
+    add_owned_fifo_orders(&mut bid_levels, &orderbook.bids);
+    add_owned_fifo_orders(&mut ask_levels, &orderbook.asks);
+
+    if let Some(collection) = splines {
+        for spline in collection.enabled_splines() {
+            add_owned_spline_side(&mut bid_levels, spline, true, current_slot);
+            add_owned_spline_side(&mut ask_levels, spline, false, current_slot);
+        }
+    }
+
+    L2LevelMaps {
+        bids: bid_levels,
+        asks: ask_levels,
+    }
+}
+
 impl L2LevelMaps {
     /// Converts raw tick/lot level maps into an [`L2Book`] with USD prices and base units.
     pub fn to_l2_book(&self, calc: &MarketCalculator) -> L2Book {
@@ -122,6 +148,83 @@ fn add_spline_side(
     }
 }
 
+#[cfg(feature = "serde")]
+fn add_owned_fifo_orders(
+    levels: &mut BTreeMap<u64, u64>,
+    orders: &[crate::owned::OrderbookEntry],
+) {
+    for order in orders {
+        let price_ticks = order.order_id.price_in_ticks.as_inner();
+        let quantity_lots = order.order.num_base_lots_remaining;
+        *levels.entry(price_ticks).or_insert(0) += quantity_lots;
+    }
+}
+
+#[cfg(feature = "serde")]
+fn add_owned_spline_side(
+    levels: &mut BTreeMap<u64, u64>,
+    spline: &crate::owned::Spline,
+    is_bid: bool,
+    current_slot: u64,
+) {
+    let mid_ticks = spline.mid_price.as_inner();
+    let last_updated_slot = spline.user_update_slot;
+
+    let regions = if is_bid {
+        spline.active_bid_regions()
+    } else {
+        spline.active_ask_regions()
+    };
+
+    for region in regions {
+        add_owned_spline_region(
+            levels,
+            mid_ticks,
+            region,
+            is_bid,
+            current_slot,
+            last_updated_slot,
+        );
+    }
+}
+
+#[cfg(feature = "serde")]
+fn add_owned_spline_region(
+    levels: &mut BTreeMap<u64, u64>,
+    mid_ticks: u64,
+    region: &crate::owned::TickRegion,
+    is_bid: bool,
+    current_slot: u64,
+    last_updated_slot: u64,
+) {
+    if region.is_empty() || !region.is_active(current_slot, last_updated_slot) {
+        return;
+    }
+
+    let density = region.density.as_inner();
+    if density == 0 {
+        return;
+    }
+
+    let mut remaining = region.unfilled_size().as_inner();
+    if remaining == 0 {
+        return;
+    }
+
+    let start_offset = region.start_offset.as_inner();
+    let end_offset = region.end_offset.as_inner();
+
+    add_spline_region_ticks(
+        levels,
+        mid_ticks,
+        start_offset,
+        end_offset,
+        density,
+        &mut remaining,
+        is_bid,
+    );
+}
+
 fn add_spline_region(
     levels: &mut BTreeMap<u64, u64>,
     mid_ticks: u64,
@@ -147,6 +250,26 @@ fn add_spline_region(
     let start_offset = region.start_offset().as_inner();
     let end_offset = region.end_offset().as_inner();
 
+    add_spline_region_ticks(
+        levels,
+        mid_ticks,
+        start_offset,
+        end_offset,
+        density,
+        &mut remaining,
+        is_bid,
+    );
+}
+
+fn add_spline_region_ticks(
+    levels: &mut BTreeMap<u64, u64>,
+    mid_ticks: u64,
+    start_offset: u64,
+    end_offset: u64,
+    density: u64,
+    remaining: &mut u64,
+    is_bid: bool,
+) {
     let (near_tick, far_tick) = if is_bid {
         (
             mid_ticks.saturating_sub(start_offset),
@@ -168,12 +291,12 @@ fn add_spline_region(
     if is_bid {
         let mut tick = high_tick;
         loop {
-            if remaining == 0 {
+            if *remaining == 0 {
                 break;
             }
-            let lots = density.min(remaining);
+            let lots = density.min(*remaining);
             *levels.entry(tick).or_insert(0) += lots;
-            remaining -= lots;
+            *remaining -= lots;
             if tick == low_tick {
                 break;
             }
@@ -181,12 +304,12 @@ fn add_spline_region(
         }
     } else {
         for tick in low_tick..=high_tick {
-            if remaining == 0 {
+            if *remaining == 0 {
                 break;
             }
-            let lots = density.min(remaining);
+            let lots = density.min(*remaining);
             *levels.entry(tick).or_insert(0) += lots;
-            remaining -= lots;
+            *remaining -= lots;
         }
     }
 }
