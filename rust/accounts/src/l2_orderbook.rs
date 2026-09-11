@@ -68,9 +68,23 @@ pub fn build_l2_orderbook(
         }
     }
 
+    // Match Phoenix WS tradeable book: drop levels that cross the spread
+    // (typically stale spline liquidity on the wrong side of FIFO top-of-book).
+    uncross_l2_levels(&mut bid_levels, &mut ask_levels);
+
     L2LevelMaps {
         bids: bid_levels,
         asks: ask_levels,
+    }
+}
+
+/// Remove crossed levels so best bid < best ask, matching Phoenix's filtered WS book.
+fn uncross_l2_levels(bid_levels: &mut BTreeMap<u64, u64>, ask_levels: &mut BTreeMap<u64, u64>) {
+    if let Some(&best_bid) = bid_levels.keys().next_back() {
+        ask_levels.retain(|&tick, _| tick > best_bid);
+    }
+    if let Some(&best_ask) = ask_levels.keys().next() {
+        bid_levels.retain(|&tick, _| tick < best_ask);
     }
 }
 
@@ -93,6 +107,10 @@ pub fn build_orderbook_levels(
             add_owned_spline_side(&mut ask_levels, spline, false, current_slot);
         }
     }
+
+    // Match Phoenix WS tradeable book: drop levels that cross the spread
+    // (typically stale spline liquidity on the wrong side of FIFO top-of-book).
+    uncross_l2_levels(&mut bid_levels, &mut ask_levels);
 
     L2LevelMaps {
         bids: bid_levels,
