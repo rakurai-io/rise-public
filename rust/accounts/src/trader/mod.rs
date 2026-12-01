@@ -25,7 +25,7 @@ pub use preferences::{
 };
 
 use super::common::{
-    PhoenixAccountDecodeError, SequenceNumber, borrow_pod, borrow_prefix, borrow_slice,
+    PhoenixAccountDecodeError, SequenceNumber, borrow_pod, borrow_prefix, borrow_slice, read_pod,
     read_prefix, read_u64, verify_discriminant,
 };
 use super::discriminants::PhoenixAccount;
@@ -983,6 +983,36 @@ impl serde::Serialize for Trader<'_> {
     }
 }
 
+/// A trader's base-lot position in one perp market (`asset_id`, the market's
+/// `PerpAssetMetadata::asset_id`), read from raw trader account bytes.
+///
+/// Unlike [`Trader::try_from_account_bytes`], this never borrows the bytes in
+/// place: each entry is copied out, so it works on unaligned data (for
+/// example account bytes inside a Geyser frame) and allocates nothing. Used
+/// for spline position caps (`Spline::position_limit_capacity`).
+///
+/// `Ok(None)`: the trader has no position entry for that market.
+pub fn read_base_lot_position(
+    data: &[u8],
+    asset_id: u64,
+) -> Result<Option<SignedBaseLots>, PhoenixAccountDecodeError> {
+    verify_discriminant(TRADER_ACCOUNT, data, PhoenixAccount::Trader.discriminant())?;
+    let map_header: TraderPositionMapHeader = read_pod(TRADER_ACCOUNT, position_map_prefix(data)?)?;
+    validate_position_map_header(&map_header)?;
+    let entries = position_entries_prefix(data, map_header.capacity())?;
+    // `len <= capacity` (validated) and `entries` holds `capacity` entries.
+    let len = usize::try_from(map_header.len()).unwrap_or(usize::MAX);
+    for raw in entries.chunks_exact(TRADER_POSITION_ENTRY_LEN).take(len) {
+        let entry: TraderPositionEntryRaw = read_pod(TRADER_ACCOUNT, raw)?;
+        if is_position_entry_asset_id(entry.asset_id)
+            && u64::from(position_entry_asset_index(entry.asset_id)) == asset_id
+        {
+            return Ok(Some(entry.position.base_lot_position));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1055,6 +1085,38 @@ mod tests {
         data[start + 32] = position_sequence_number;
         data[start + 33..start + 40]
             .copy_from_slice(&accumulated_funding_for_active_position.to_le_bytes()[..7]);
+    }
+
+    #[test]
+    fn base_lot_position_reads_unaligned_bytes_like_the_view() {
+        let words = aligned_trader_account_data(2, 3);
+        let aligned = bytemuck::cast_slice::<u64, u8>(&words);
+        let view = Trader::try_from_account_bytes(aligned).unwrap();
+        let want = view
+            .positions()
+            .find(|(id, _)| *id == 42)
+            .map(|(_, p)| p.base_lot_position());
+        assert_eq!(read_base_lot_position(aligned, 42).unwrap(), want);
+        assert_eq!(want, Some(SignedBaseLots::new(-5)));
+
+        // The same bytes at an odd offset: the view refuses, the reader works.
+        let mut shifted = vec![0u8; aligned.len() + 1];
+        shifted[1..].copy_from_slice(aligned);
+        assert!(Trader::try_from_account_bytes(&shifted[1..]).is_err());
+        assert_eq!(
+            read_base_lot_position(&shifted[1..], 42).unwrap(),
+            Some(SignedBaseLots::new(-5))
+        );
+        // An entry with no position size is still a position entry (0 lots).
+        assert_eq!(
+            read_base_lot_position(&shifted[1..], 43).unwrap(),
+            Some(SignedBaseLots::new(0))
+        );
+        // No entry for the market; entries past `len` are not read.
+        assert_eq!(read_base_lot_position(&shifted[1..], 44).unwrap(), None);
+        // Not a trader account.
+        shifted[1] ^= 0xFF;
+        assert!(read_base_lot_position(&shifted[1..], 42).is_err());
     }
 
     #[test]

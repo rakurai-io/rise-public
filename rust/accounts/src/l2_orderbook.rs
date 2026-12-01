@@ -15,6 +15,14 @@
 //!    (<https://docs.phoenix.trade/phoenix/matching-engine/spline-liquidity#how-spline-levels-become-visible>).
 //!    This mirrors Phoenix's own `liquidity_levels_from_regions`
 //!    (`owned/internal.rs`), which is private.
+//!
+//!    **Risk capacity.** Each spline side can be capped
+//!    ([`build_orderbook_levels_with_capacity`]): the ladder stops once the
+//!    side's capacity is shown, nearest-to-mid ticks first, as Phoenix's
+//!    function does (<https://docs.phoenix.trade/phoenix/matching-engine/spline-liquidity#risk-caps>).
+//!    The same capacity is a risk counter for step 3: every lot a spline takes
+//!    from FIFO (visible or hidden) uses it up, and afterwards the shown size
+//!    is trimmed to what is left, again nearest-to-mid first.
 //! 3. **Splines match FIFO first.** A spline tick that crosses the FIFO book
 //!    (bid >= best FIFO ask, or ask <= best FIFO bid) takes FIFO liquidity,
 //!    best spline price first (ties: spline index order), best FIFO price first.
@@ -29,8 +37,9 @@
 //! 5. **Merge.** Spline levels are added to the FIFO book, dropping any spline
 //!    bid >= the best FIFO ask and any spline ask <= the best FIFO bid.
 //!
-//! Not applied (yet): per-spline risk caps (they need the maker's trader
-//! account) and the execution price band (commodity markets only). The book is
+//! The caller computes the capacities (it needs each maker's trader account);
+//! [`build_orderbook_levels`] and [`build_l2_orderbook`] apply none. Not
+//! applied: the execution price band (commodity markets only). The book is
 //! evaluated at the `current_slot` the caller passes; spline regions and FIFO
 //! orders can expire later without any account write.
 
@@ -115,6 +124,7 @@ pub fn build_l2_orderbook(
                 spline.ask_base_width().as_inner(),
                 spline.active_bid_regions().iter().map(params),
                 spline.active_ask_regions().iter().map(params),
+                (UNLIMITED, UNLIMITED),
             ));
         }
     }
@@ -123,12 +133,28 @@ pub fn build_l2_orderbook(
 }
 
 /// Builds the L2 level maps from the owned account views, evaluated at
-/// `current_slot` (see the module docs for the rules).
+/// `current_slot` (see the module docs for the rules), with no risk caps.
 #[cfg(feature = "serde")]
 pub fn build_orderbook_levels(
     orderbook: &crate::owned::Orderbook,
     splines: Option<&crate::owned::SplineCollection>,
     current_slot: u64,
+) -> L2LevelMaps {
+    build_orderbook_levels_with_capacity(orderbook, splines, current_slot, |_| {
+        crate::owned::SplineRiskCapacity::unlimited()
+    })
+}
+
+/// [`build_orderbook_levels`] with a risk capacity per enabled spline, from
+/// `capacity` (called once per enabled spline, in collection order). For the
+/// position cap use [`crate::owned::Spline::position_limit_capacity`] with the
+/// maker's current position in this market.
+#[cfg(feature = "serde")]
+pub fn build_orderbook_levels_with_capacity(
+    orderbook: &crate::owned::Orderbook,
+    splines: Option<&crate::owned::SplineCollection>,
+    current_slot: u64,
+    mut capacity: impl FnMut(&crate::owned::Spline) -> crate::owned::SplineRiskCapacity,
 ) -> L2LevelMaps {
     let mut fifo_bids = BTreeMap::new();
     let mut fifo_asks = BTreeMap::new();
@@ -158,12 +184,14 @@ pub fn build_orderbook_levels(
             let params = |r: &crate::owned::TickRegion| {
                 RegionParams::from_owned(r, current_slot, user_update_slot)
             };
+            let cap = capacity(spline);
             ladders.push(SplineLadder::build(
                 spline.mid_price.as_inner(),
                 spline.bid_base_width.as_inner(),
                 spline.ask_base_width.as_inner(),
                 spline.active_bid_regions().iter().map(params),
                 spline.active_ask_regions().iter().map(params),
+                (cap.max_bid_lots.as_inner(), cap.max_ask_lots.as_inner()),
             ));
         }
     }
@@ -257,29 +285,72 @@ struct LadderTick {
     hidden: u64,
 }
 
-/// One spline's per-tick ladder on each side.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// No risk cap on a side.
+const UNLIMITED: u64 = u64::MAX;
+
+/// One spline's per-tick ladder on each side, with each side's remaining
+/// risk capacity in base lots.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct SplineLadder {
     bids: Vec<LadderTick>,
     asks: Vec<LadderTick>,
+    /// Lots the spline may still fill on each side: limits what step 3 takes
+    /// and, after it, what is shown.
+    bid_risk: u64,
+    ask_risk: u64,
 }
 
 impl SplineLadder {
+    /// `(bid_cap, ask_cap)`: the side's risk capacity in base lots.
     fn build(
         mid: u64,
         bid_base_width: u64,
         ask_base_width: u64,
         bid_regions: impl Iterator<Item = RegionParams>,
         ask_regions: impl Iterator<Item = RegionParams>,
+        (bid_cap, ask_cap): (u64, u64),
     ) -> Self {
-        let mut ladder = Self::default();
+        let mut ladder = Self {
+            bids: Vec::new(),
+            asks: Vec::new(),
+            bid_risk: bid_cap,
+            ask_risk: ask_cap,
+        };
+        // Shown size counts down the cap across the side's regions, in
+        // region order (nearest to mid first), as in Phoenix's function.
+        let mut shown_left = bid_cap;
         for region in bid_regions {
-            push_region_ticks(&mut ladder.bids, mid, bid_base_width, true, &region);
+            push_region_ticks(
+                &mut ladder.bids,
+                mid,
+                bid_base_width,
+                true,
+                &region,
+                &mut shown_left,
+            );
         }
+        let mut shown_left = ask_cap;
         for region in ask_regions {
-            push_region_ticks(&mut ladder.asks, mid, ask_base_width, false, &region);
+            push_region_ticks(
+                &mut ladder.asks,
+                mid,
+                ask_base_width,
+                false,
+                &region,
+                &mut shown_left,
+            );
         }
         ladder
+    }
+}
+
+/// Trims a side's shown size to `risk`, keeping the ticks nearest to mid
+/// (ladder order) and cutting the far end.
+fn trim_to_risk(ticks: &mut [LadderTick], risk: u64) {
+    let mut left = risk;
+    for tick in ticks {
+        tick.visible = tick.visible.min(left);
+        left -= tick.visible;
     }
 }
 
@@ -293,12 +364,16 @@ impl SplineLadder {
 /// shows more than the region holds; and the first tick with size carries the
 /// region's remaining hidden take size (`top_level_hidden_take_size -
 /// hidden_filled_size`), used only when matching FIFO.
+///
+/// `shown_left` is the side's remaining risk capacity: the ladder stops when
+/// it runs out (the last tick may be partial), like Phoenix's `lots_remaining`.
 fn push_region_ticks(
     out: &mut Vec<LadderTick>,
     mid: u64,
     base_width: u64,
     is_bid: bool,
     region: &RegionParams,
+    shown_left: &mut u64,
 ) {
     if !region.active || region.density == 0 {
         return;
@@ -317,7 +392,7 @@ fn push_region_ticks(
     let mut filled_at_tick = region.filled_size % density;
     let end = region.end_offset.saturating_add(base_width);
 
-    while offset < end && unfilled > 0 {
+    while offset < end && unfilled > 0 && *shown_left > 0 {
         let price = if is_bid {
             // A bid tick at or below price 0 can't exist; deeper ticks neither.
             match mid.checked_sub(offset) {
@@ -327,8 +402,9 @@ fn push_region_ticks(
         } else {
             mid.saturating_add(offset)
         };
-        let lots = (density - filled_at_tick).min(unfilled);
+        let lots = (density - filled_at_tick).min(unfilled).min(*shown_left);
         filled_at_tick = 0;
+        *shown_left -= lots;
         out.push(LadderTick {
             price,
             visible: lots,
@@ -348,6 +424,11 @@ fn build_levels(
 ) -> L2LevelMaps {
     match_splines_against_fifo(&mut ladders, &mut fifo_asks, true);
     match_splines_against_fifo(&mut ladders, &mut fifo_bids, false);
+    // What the FIFO takes used up is no longer shown (risk caps).
+    for ladder in &mut ladders {
+        trim_to_risk(&mut ladder.bids, ladder.bid_risk);
+        trim_to_risk(&mut ladder.asks, ladder.ask_risk);
+    }
 
     let mut spline_bids: BTreeMap<u64, u64> = BTreeMap::new();
     let mut spline_asks: BTreeMap<u64, u64> = BTreeMap::new();
@@ -387,7 +468,8 @@ fn build_levels(
 ///
 /// Spline ticks are processed best price first, ties in spline-index order,
 /// then in ladder order. Each tick takes the best FIFO price first, using its
-/// visible size, then its hidden size.
+/// visible size, then its hidden size, never more than the side's remaining
+/// risk capacity (which every take uses up).
 fn match_splines_against_fifo(
     ladders: &mut [SplineLadder],
     fifo: &mut BTreeMap<u64, u64>,
@@ -436,10 +518,10 @@ fn match_splines_against_fifo(
 
     for (price, spline, index) in crossing {
         let ladder = &mut ladders[spline];
-        let tick = if spline_is_bid {
-            &mut ladder.bids[index]
+        let (tick, risk) = if spline_is_bid {
+            (&mut ladder.bids[index], &mut ladder.bid_risk)
         } else {
-            &mut ladder.asks[index]
+            (&mut ladder.asks[index], &mut ladder.ask_risk)
         };
         loop {
             let Some(fifo_price) = best_fifo(fifo) else {
@@ -449,7 +531,7 @@ fn match_splines_against_fifo(
                 // Later ticks are priced worse, so none of them cross either.
                 return;
             }
-            let capacity = tick.visible + tick.hidden;
+            let capacity = (tick.visible + tick.hidden).min(*risk);
             if capacity == 0 {
                 break;
             }
@@ -458,6 +540,7 @@ fn match_splines_against_fifo(
             };
             let taken = capacity.min(*fifo_lots);
             *fifo_lots -= taken;
+            *risk -= taken;
             if *fifo_lots == 0 {
                 fifo.remove(&fifo_price);
             }
@@ -598,7 +681,14 @@ mod tests {
         SplineLadder {
             bids: bids.iter().map(|&(p, l)| tick(p, l, 0)).collect(),
             asks: asks.iter().map(|&(p, l)| tick(p, l, 0)).collect(),
+            bid_risk: UNLIMITED,
+            ask_risk: UNLIMITED,
         }
+    }
+
+    /// `push_region_ticks` with no risk cap.
+    fn push(out: &mut Vec<LadderTick>, mid: u64, bw: u64, is_bid: bool, r: &RegionParams) {
+        push_region_ticks(out, mid, bw, is_bid, r, &mut UNLIMITED.clone());
     }
 
     // --- ladder -----------------------------------------------------------
@@ -607,14 +697,14 @@ mod tests {
     fn ladder_adds_base_width_and_excludes_end_tick() {
         let mut out = Vec::new();
         // Offsets [0, 3) plus base width 1 → ticks 1, 2, 3 from mid.
-        push_region_ticks(&mut out, 1000, 1, true, &region(0, 3, 10, 30, 0));
+        push(&mut out, 1000, 1, true, &region(0, 3, 10, 30, 0));
         assert_eq!(
             out,
             vec![tick(999, 10, 0), tick(998, 10, 0), tick(997, 10, 0)]
         );
 
         let mut out = Vec::new();
-        push_region_ticks(&mut out, 1000, 2, false, &region(1, 3, 10, 20, 0));
+        push(&mut out, 1000, 2, false, &region(1, 3, 10, 20, 0));
         assert_eq!(out, vec![tick(1003, 10, 0), tick(1004, 10, 0)]);
     }
 
@@ -622,14 +712,14 @@ mod tests {
     fn ladder_takes_fills_from_the_first_ticks() {
         let mut out = Vec::new();
         // 25 filled of 40: first two ticks gone, third has 5 left, fourth 10.
-        push_region_ticks(&mut out, 1000, 0, false, &region(0, 4, 10, 40, 25));
+        push(&mut out, 1000, 0, false, &region(0, 4, 10, 40, 25));
         assert_eq!(out, vec![tick(1002, 5, 0), tick(1003, 10, 0)]);
     }
 
     #[test]
     fn ladder_never_shows_more_than_unfilled_size() {
         let mut out = Vec::new();
-        push_region_ticks(&mut out, 1000, 0, false, &region(0, 10, 10, 25, 0));
+        push(&mut out, 1000, 0, false, &region(0, 10, 10, 25, 0));
         assert_eq!(
             out,
             vec![tick(1000, 10, 0), tick(1001, 10, 0), tick(1002, 5, 0)]
@@ -641,8 +731,8 @@ mod tests {
         let mut out = Vec::new();
         let mut inactive = region(0, 3, 10, 30, 0);
         inactive.active = false;
-        push_region_ticks(&mut out, 1000, 0, true, &inactive);
-        push_region_ticks(&mut out, 1000, 0, true, &region(0, 3, 0, 30, 0));
+        push(&mut out, 1000, 0, true, &inactive);
+        push(&mut out, 1000, 0, true, &region(0, 3, 0, 30, 0));
         assert!(out.is_empty());
     }
 
@@ -652,7 +742,7 @@ mod tests {
         r.top_level_hidden_take_size = 50;
         r.hidden_filled_size = 20;
         let mut out = Vec::new();
-        push_region_ticks(&mut out, 1000, 0, false, &r);
+        push(&mut out, 1000, 0, false, &r);
         assert_eq!(out, vec![tick(1001, 8, 30), tick(1002, 10, 0)]);
     }
 
@@ -688,6 +778,8 @@ mod tests {
         let mut ladders = vec![SplineLadder {
             bids: vec![],
             asks: vec![tick(98, 5, 10), tick(99, 5, 0)],
+            bid_risk: UNLIMITED,
+            ask_risk: UNLIMITED,
         }];
         let mut fifo_bids = map(&[(99, 12), (100, 1)]);
         match_splines_against_fifo(&mut ladders, &mut fifo_bids, false);
@@ -801,5 +893,56 @@ mod tests {
         let out = build_levels(BTreeMap::new(), map(&[(102, 3)]), ladders);
         assert_eq!(out.bids, map(&[(101, 11)]));
         assert_eq!(out.asks, map(&[(102, 16)]));
+    }
+
+    // --- risk capacity ------------------------------------------------------
+
+    #[test]
+    fn capacity_cuts_the_ladder_far_end_across_regions() {
+        // Two regions of 3 ticks x 10 lots; cap 45 → 10,10,10 | 10,5.
+        let near = region(0, 3, 10, 30, 0);
+        let far = region(3, 6, 10, 30, 0);
+        let l = SplineLadder::build(1000, 0, 0, [].into_iter(), [near, far].into_iter(), (0, 45));
+        let lots: Vec<_> = l.asks.iter().map(|t| (t.price, t.visible)).collect();
+        assert_eq!(
+            lots,
+            vec![(1000, 10), (1001, 10), (1002, 10), (1003, 10), (1004, 5)]
+        );
+        // Bid cap 0: no bid ladder.
+        let l = SplineLadder::build(1000, 0, 0, [near].into_iter(), [].into_iter(), (0, 0));
+        assert!(l.bids.is_empty());
+    }
+
+    #[test]
+    fn fifo_takes_use_up_risk_and_shown_size_is_trimmed() {
+        // Ask ladder 98:5 (+10 hidden), 99:5, 100:5; risk 12.
+        let mut l = SplineLadder {
+            bids: vec![],
+            asks: vec![tick(98, 5, 10), tick(99, 5, 0), tick(100, 5, 0)],
+            bid_risk: UNLIMITED,
+            ask_risk: 12,
+        };
+        let mut fifo_bids = map(&[(98, 20)]);
+        match_splines_against_fifo(std::slice::from_mut(&mut l), &mut fifo_bids, false);
+        // 98 can take 5 visible + 10 hidden = 15, but only 12 of risk.
+        assert_eq!(fifo_bids, map(&[(98, 8)]));
+        assert_eq!(l.ask_risk, 0);
+        // Nothing left to show.
+        let out = build_levels(BTreeMap::new(), BTreeMap::new(), vec![l]);
+        assert!(out.asks.is_empty());
+    }
+
+    #[test]
+    fn shown_size_after_takes_keeps_the_near_ticks() {
+        // Risk 10 = what is shown; a take of 3 hidden lots leaves 7 to show.
+        let l = SplineLadder {
+            bids: vec![],
+            asks: vec![tick(98, 0, 3), tick(99, 5, 0), tick(100, 5, 0)],
+            bid_risk: UNLIMITED,
+            ask_risk: 10,
+        };
+        let out = build_levels(map(&[(98, 3)]), BTreeMap::new(), vec![l]);
+        assert!(out.bids.is_empty());
+        assert_eq!(out.asks, map(&[(99, 5), (100, 2)]));
     }
 }
