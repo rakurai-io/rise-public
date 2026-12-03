@@ -8,8 +8,11 @@ use serde::ser::SerializeStruct;
 
 use super::price::PriceComponent;
 use super::symbol::AssetSymbol;
+use crate::common::{PhoenixAccountDecodeError, read_pod};
+use crate::margin_risk::AssetRisk;
 #[cfg(feature = "serde")]
 use crate::serde_helpers::pubkey_string;
+use phoenix_rise_math::{LeverageTier as MathLeverageTier, LeverageTiers};
 
 const_assert_eq!(core::mem::size_of::<StaticMarketParams>(), 48);
 const_assert_eq!(core::mem::size_of::<LeverageTier>(), 24);
@@ -165,6 +168,70 @@ pub(super) struct PerpAssetMetadataLayout {
 pub const ASSET_MAP_VARIANT_PERP: u8 = 0;
 /// Asset-map slot variant tag for a spot collateral collection.
 pub const ASSET_MAP_VARIANT_SPOT: u8 = 1;
+
+/// Margin inputs of one map slot's metadata (`slot` starts at the metadata,
+/// after the 16-byte symbol key), or `None` for a tombstoned or spot slot.
+///
+/// Reads only the fields margin needs, with unaligned copies, instead of
+/// copying the whole 1,568-byte layout: it runs for every asset on every
+/// PerpAssetMap write.
+pub(super) fn asset_risk(slot: &[u8]) -> Result<Option<AssetRisk>, PhoenixAccountDecodeError> {
+    use core::mem::{offset_of, size_of};
+
+    use super::price::{MarkPrice, TicksAtSlot};
+
+    const ACCOUNT: &str = "PerpAssetMap";
+    fn at<T: Pod>(slot: &[u8], offset: usize) -> Result<T, PhoenixAccountDecodeError> {
+        let bytes = slot.get(offset..offset + size_of::<T>()).ok_or(
+            PhoenixAccountDecodeError::AccountTooSmall {
+                account: ACCOUNT,
+                expected: offset + size_of::<T>(),
+                actual: slot.len(),
+            },
+        )?;
+        read_pod(ACCOUNT, bytes)
+    }
+
+    type L = PerpAssetMetadataLayout;
+    let tombstoned: u8 = at(
+        slot,
+        offset_of!(L, short_map_metadata)
+            + offset_of!(StableIndexedShortMapMetadata, is_tombstoned),
+    )?;
+    let variant: u8 = at(slot, offset_of!(L, asset_map_variant))?;
+    if tombstoned != 0 || variant != ASSET_MAP_VARIANT_PERP {
+        return Ok(None);
+    }
+    let params: StaticMarketParams = at(slot, offset_of!(L, static_market_params))?;
+    let risk: RiskParams = at(slot, offset_of!(L, risk_params))?;
+    let funding: i64 = at(
+        slot,
+        offset_of!(L, funding_accumulator)
+            + offset_of!(FundingAccumulator, cumulative_funding_rate),
+    )?;
+    let mark: u64 = at(
+        slot,
+        offset_of!(L, oracle_price)
+            + offset_of!(PriceComponent, mark_price)
+            + offset_of!(MarkPrice, price)
+            + offset_of!(TicksAtSlot, ticks),
+    )?;
+    Ok(Some(AssetRisk {
+        asset_id: params.asset_id(),
+        mark_price_ticks: mark,
+        tick_size: params.tick_size.as_inner(),
+        base_lot_decimals: params.base_lot_decimals,
+        upnl_risk_factor_bps: risk.upnl_risk_factor.as_inner(),
+        cumulative_funding_rate: funding,
+        leverage_tiers: LeverageTiers::new_unchecked(risk.leverage_tiers.map(|t| {
+            MathLeverageTier {
+                upper_bound_size: t.upper_bound_size,
+                max_leverage: t.max_leverage,
+                limit_order_risk_factor: t.limit_order_risk_factor,
+            }
+        })),
+    }))
+}
 
 /// View over one PerpAssetMap metadata slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

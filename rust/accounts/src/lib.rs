@@ -38,6 +38,7 @@ pub mod escrow;
 pub mod global_config;
 pub mod global_trader_index;
 pub mod l2_orderbook;
+pub mod margin_risk;
 pub mod multi_arena;
 mod multi_arena_tree;
 pub mod orderbook;
