@@ -474,6 +474,14 @@ impl SplineRiskCapacity {
             max_ask_lots: BaseLots::new_const(u32::MAX as u64),
         }
     }
+
+    /// The tighter of two caps, per side (margin and position limit).
+    pub fn min(self, other: Self) -> Self {
+        Self {
+            max_bid_lots: self.max_bid_lots.min(other.max_bid_lots),
+            max_ask_lots: self.max_ask_lots.min(other.max_ask_lots),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -574,6 +582,52 @@ impl Spline {
             SplineSide::Bid => self.max_position_size_long,
             SplineSide::Ask => self.max_position_size_short,
         })
+    }
+
+    /// The margin cap alone ([`crate::margin_risk::margin_capacity`]): from
+    /// the maker's effective collateral after this spline's
+    /// `leverage_decrease_in_bps` haircut, and its position here.
+    pub fn margin_capacity(
+        &self,
+        risk: &crate::margin_risk::AssetRisk,
+        effective_collateral: i128,
+        base_position_lots: i64,
+    ) -> SplineRiskCapacity {
+        let (bid, ask) = crate::margin_risk::margin_capacity(
+            risk,
+            effective_collateral,
+            self.leverage_decrease_in_bps.as_inner(),
+            base_position_lots,
+        );
+        SplineRiskCapacity::new(BaseLots::new(bid), BaseLots::new(ask))
+    }
+
+    /// Phoenix's spline risk cap: the margin cap, and the position-limit cap
+    /// when the spline has limits, whichever is tighter per side.
+    pub fn risk_capacity(
+        &self,
+        risk: &crate::margin_risk::AssetRisk,
+        maker: crate::trader::TraderMarginState,
+    ) -> SplineRiskCapacity {
+        self.margin_capacity(risk, maker.effective_collateral, maker.position)
+            .min(self.position_limit_capacity(maker.position))
+    }
+
+    /// An upper bound on the base lots each side `(bid, ask)` can ever show or
+    /// fill at the current parameters: every active region's total size plus
+    /// its hidden take size. A cap at or above it changes nothing, so callers
+    /// can tell a cap change that moves the book from one that cannot.
+    pub fn side_size_bound(&self) -> (u64, u64) {
+        let side = |regions: &[TickRegion]| {
+            regions.iter().fold(0u64, |acc, r| {
+                acc.saturating_add(r.total_size.as_inner())
+                    .saturating_add(r.top_level_hidden_take_size.as_inner())
+            })
+        };
+        (
+            side(self.active_bid_regions()),
+            side(self.active_ask_regions()),
+        )
     }
 
     pub fn position_limit_capacity(&self, base_position_lots: i64) -> SplineRiskCapacity {
