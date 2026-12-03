@@ -229,6 +229,26 @@ impl<'a> PerpAssetMap<'a> {
             })
     }
 
+    /// Calls `f` with the margin inputs of every active perp asset, in map
+    /// order, without copying whole entries or allocating
+    /// ([`crate::margin_risk::RiskInputs::update`]).
+    pub fn for_each_asset_risk(
+        &self,
+        mut f: impl FnMut(crate::margin_risk::AssetRisk),
+    ) -> Result<(), PhoenixAccountDecodeError> {
+        let entries_start = PERP_ASSET_MAP_HEADER_LEN;
+        let entries_len = self.slots_used as usize * PERP_ASSET_MAP_ENTRY_LEN;
+        for slot in self.data[entries_start..entries_start + entries_len]
+            .chunks_exact(PERP_ASSET_MAP_ENTRY_LEN)
+        {
+            // Skip the 16-byte symbol key.
+            if let Some(risk) = metadata::asset_risk(&slot[16..])? {
+                f(risk);
+            }
+        }
+        Ok(())
+    }
+
     /// Find the first metadata entry whose symbol bytes match `symbol`.
     ///
     /// Tombstoned entries are skipped.

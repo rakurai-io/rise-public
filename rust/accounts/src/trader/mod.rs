@@ -1013,6 +1013,84 @@ pub fn read_base_lot_position(
     Ok(None)
 }
 
+/// A spline maker's margin state, from its trader account
+/// ([`read_margin_state`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraderMarginState {
+    /// Portfolio-wide effective collateral in quote lots: quote collateral +
+    /// discounted uPnL + unsettled funding over every position, + discounted
+    /// spot collateral.
+    pub effective_collateral: i128,
+    /// Base lots in the asked-for market (0 without a position entry).
+    pub position: i64,
+}
+
+/// Reads a trader's effective collateral and its position in `asset_id`, for
+/// spline margin capacity ([`crate::margin_risk`]).
+///
+/// One pass over the position map with unaligned copies: works on Geyser
+/// account bytes and allocates nothing. A position in an asset `inputs` does
+/// not know (delisted, or the map not read yet) is an error: the effective
+/// collateral would be wrong. A spot balance without a valuation counts as
+/// zero, like `phoenix-rise-math`'s unpriced collateral.
+pub fn read_margin_state(
+    data: &[u8],
+    asset_id: u64,
+    inputs: &crate::margin_risk::RiskInputs,
+) -> Result<TraderMarginState, PhoenixAccountDecodeError> {
+    verify_discriminant(TRADER_ACCOUNT, data, PhoenixAccount::Trader.discriminant())?;
+    let collateral_at = core::mem::offset_of!(TraderHeader, trader_state)
+        + core::mem::offset_of!(TraderState, quote_lot_collateral);
+    let collateral: SignedQuoteLots = read_pod(
+        TRADER_ACCOUNT,
+        data.get(collateral_at..collateral_at + 8).ok_or(
+            PhoenixAccountDecodeError::AccountTooSmall {
+                account: TRADER_ACCOUNT,
+                expected: collateral_at + 8,
+                actual: data.len(),
+            },
+        )?,
+    )?;
+    let map_header: TraderPositionMapHeader = read_pod(TRADER_ACCOUNT, position_map_prefix(data)?)?;
+    validate_position_map_header(&map_header)?;
+    let entries = position_entries_prefix(data, map_header.capacity())?;
+    let len = usize::try_from(map_header.len()).unwrap_or(usize::MAX);
+
+    let mut total = i128::from(collateral.as_inner());
+    let mut position = 0;
+    for raw in entries.chunks_exact(TRADER_POSITION_ENTRY_LEN).take(len) {
+        let asset_id_raw = read_u64(raw, 0);
+        if is_position_entry_asset_id(asset_id_raw) {
+            let entry: TraderPositionEntryRaw = read_pod(TRADER_ACCOUNT, raw)?;
+            let id = u64::from(position_entry_asset_index(asset_id_raw));
+            let risk = inputs
+                .asset(id)
+                .ok_or(PhoenixAccountDecodeError::InvalidData {
+                    account: TRADER_ACCOUNT,
+                    reason: "position in an asset missing from the perp asset map",
+                })?;
+            let p = entry.position;
+            total += crate::margin_risk::position_collateral(
+                risk,
+                p.base_lot_position.as_inner(),
+                p.virtual_quote_lot_position.as_inner(),
+                p.cumulative_funding_snapshot.as_inner(),
+            );
+            if id == asset_id {
+                position = p.base_lot_position.as_inner();
+            }
+        } else if let Some((spot, valuation)) =
+            read_spot_collateral_entry(raw).and_then(|s| inputs.spot(s.asset_index).map(|v| (s, v)))
+        {
+            total += crate::margin_risk::spot_collateral(valuation, spot.balance);
+        }
+    }
+    Ok(TraderMarginState {
+        effective_collateral: total,
+        position,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1117,6 +1195,76 @@ mod tests {
         // Not a trader account.
         shifted[1] ^= 0xFF;
         assert!(read_base_lot_position(&shifted[1..], 42).is_err());
+    }
+
+    #[test]
+    fn margin_state_reads_collateral_positions_and_spot_unaligned() {
+        use crate::margin_risk::{AssetRisk, RiskInputs, SpotRisk};
+        use phoenix_rise_math::{BaseLots, BasisPoints, Constant, LeverageTier, LeverageTiers};
+
+        let mut words = aligned_trader_account_data(3, 3);
+        let data = bytemuck::cast_slice_mut::<u64, u8>(&mut words);
+        // Quote collateral 1,000 (TraderState at 88).
+        data[88..96].copy_from_slice(&1_000_i64.to_le_bytes());
+        // Third entry: 100 lamports of native SOL.
+        let spot = TRADER_POSITION_ENTRIES_START + 2 * TRADER_POSITION_ENTRY_LEN;
+        data[spot..spot + 8].copy_from_slice(&u64::from(NATIVE_SOL_ASSET_INDEX).to_le_bytes());
+        data[spot + 8..spot + 16].copy_from_slice(&100_u64.to_le_bytes());
+
+        let tier = LeverageTier {
+            upper_bound_size: BaseLots::new(1_000),
+            max_leverage: Constant::new(10),
+            limit_order_risk_factor: BasisPoints::new(10_000),
+        };
+        let risk = |asset_id| AssetRisk {
+            asset_id,
+            mark_price_ticks: 1,
+            tick_size: 1,
+            base_lot_decimals: 0,
+            upnl_risk_factor_bps: 10_000,
+            cumulative_funding_rate: 11,
+            leverage_tiers: LeverageTiers::new_unchecked([tier; 4]),
+        };
+        let mut assets = vec![risk(43), risk(42)];
+        let sol = SpotRisk {
+            asset_index: NATIVE_SOL_ASSET_INDEX,
+            price_per_base_lot: 10,
+            native_units_per_base_lot: 1,
+            max_global_balance: 1_000,
+            min_margin_discount_bps: 0,
+            max_margin_discount_bps: 0,
+        };
+        let inputs = RiskInputs::from_parts(assets.clone(), vec![sol]);
+        // Asset 42: short 5 worth -5 at mark 1, virtual quote +10: uPnL +5;
+        // funding snapshot 11 = the rate: none. SOL: 100 * 10 = 1,000.
+        let want = TraderMarginState {
+            effective_collateral: 1_000 + 5 + 1_000,
+            position: -5,
+        };
+        let aligned = bytemuck::cast_slice::<u64, u8>(&words);
+        assert_eq!(read_margin_state(aligned, 42, &inputs).unwrap(), want);
+        let mut shifted = vec![0u8; aligned.len() + 1];
+        shifted[1..].copy_from_slice(aligned);
+        assert_eq!(read_margin_state(&shifted[1..], 42, &inputs).unwrap(), want);
+        // No position in the asked-for market: position 0, same collateral.
+        assert_eq!(
+            read_margin_state(&shifted[1..], 7, &inputs)
+                .unwrap()
+                .position,
+            0
+        );
+        // Unvalued spot counts as zero; an unknown perp asset is an error.
+        let no_spot = RiskInputs::from_parts(assets.clone(), vec![]);
+        assert_eq!(
+            read_margin_state(&shifted[1..], 42, &no_spot)
+                .unwrap()
+                .effective_collateral,
+            1_005
+        );
+        assets.retain(|a| a.asset_id != 43);
+        assert!(
+            read_margin_state(&shifted[1..], 42, &RiskInputs::from_parts(assets, vec![])).is_err()
+        );
     }
 
     #[test]
