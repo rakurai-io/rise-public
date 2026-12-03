@@ -914,6 +914,16 @@ mod tests {
     }
 
     #[test]
+    fn phoenix_worked_example_ladder() {
+        // Phoenix support (2026-12-03): bid ticks of 25 lots with 10 filled at
+        // the top, bid cap 60 → 15, 25, 20, then nothing.
+        let bids = region(0, 4, 25, 100, 10);
+        let l = SplineLadder::build(1000, 0, 0, [bids].into_iter(), [].into_iter(), (60, 0));
+        let lots: Vec<_> = l.bids.iter().map(|t| (t.price, t.visible)).collect();
+        assert_eq!(lots, vec![(1000, 15), (999, 25), (998, 20)]);
+    }
+
+    #[test]
     fn fifo_takes_use_up_risk_and_shown_size_is_trimmed() {
         // Ask ladder 98:5 (+10 hidden), 99:5, 100:5; risk 12.
         let mut l = SplineLadder {
