@@ -1091,6 +1091,69 @@ pub fn read_margin_state(
     })
 }
 
+/// A **hot** trader's margin state, from the Global Trader Index and the
+/// Active Trader Buffer; `Ok(None)` when the trader is not in the GTI (cold:
+/// use [`read_margin_state`] on its trader account).
+///
+/// While a trader is hot its live collateral, positions and spot balances
+/// are kept in the GTI/ATB arenas, and its trader account is not updated: a
+/// position read from the account is stale for as long as the trader stays
+/// hot (often hours for an active maker). Never add the two together; this
+/// is the selection `core::trader_snapshot` makes.
+///
+/// Same sums as [`read_margin_state`]: quote collateral (the GTI's
+/// `TraderState`) + each perp position's discounted uPnL and unsettled
+/// funding + discounted spot collateral (SPL and native SOL). A position in an
+/// asset `inputs` does not know is an error. The views copy values out, so
+/// GTI/ATB buffers may be unaligned (Geyser bytes); nothing is allocated.
+/// `trader` is the trader account's key bytes (callers may use another
+/// `solana-pubkey` version).
+pub fn read_hot_margin_state(
+    gti: &crate::global_trader_index::GlobalTraderIndex<'_>,
+    atb: &crate::active_trader_buffer::ActiveTraderBuffer<'_>,
+    trader: [u8; 32],
+    asset_id: u64,
+    inputs: &crate::margin_risk::RiskInputs,
+) -> Result<Option<TraderMarginState>, PhoenixAccountDecodeError> {
+    let trader = solana_pubkey::Pubkey::new_from_array(trader);
+    let (Some(node), Some(state)) = (gti.index(&trader), gti.get(&trader)) else {
+        return Ok(None);
+    };
+    let mut total = i128::from(state.quote_lot_collateral.as_inner());
+    let mut position = 0;
+    for (id, p) in atb.iter_positions(node) {
+        let id = u64::from(id.asset_id());
+        let risk = inputs
+            .asset(id)
+            .ok_or(PhoenixAccountDecodeError::InvalidData {
+                account: "ActiveTraderBuffer",
+                reason: "position in an asset missing from the perp asset map",
+            })?;
+        let p = p.position;
+        total += crate::margin_risk::position_collateral(
+            risk,
+            p.base_lot_position.as_inner(),
+            p.virtual_quote_lot_position.as_inner(),
+            p.cumulative_funding_snapshot.as_inner(),
+        );
+        if id == asset_id {
+            position = p.base_lot_position.as_inner();
+        }
+    }
+    for spot in atb
+        .iter_spot_collaterals(node)
+        .chain(atb.get_native_sol_collateral(node))
+    {
+        if let Some(valuation) = inputs.spot(spot.asset_index) {
+            total += crate::margin_risk::spot_collateral(valuation, spot.balance);
+        }
+    }
+    Ok(Some(TraderMarginState {
+        effective_collateral: total,
+        position,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1265,6 +1328,115 @@ mod tests {
         assert!(
             read_margin_state(&shifted[1..], 42, &RiskInputs::from_parts(assets, vec![])).is_err()
         );
+    }
+
+    #[test]
+    fn hot_margin_state_reads_gti_collateral_and_atb_positions_and_spot() {
+        use crate::active_trader_buffer::ActiveTraderBuffer;
+        use crate::global_trader_index::GlobalTraderIndex;
+        use crate::margin_risk::{AssetRisk, RiskInputs, SpotRisk};
+        use phoenix_rise_math::{BaseLots, BasisPoints, Constant, LeverageTier, LeverageTiers};
+
+        let u32_at = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let u64_at = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        // Multi-arena prefix: header (48) + superblock (size, arenas, active
+        // arenas, nodes per arena, bump, free list) + root at 80; nodes from
+        // 96 are left/right/parent/color, key, value.
+        let tree = |disc: [u8; 8], nodes: u32, node_len: usize, root: u32| {
+            let mut b = vec![0u8; 96 + nodes as usize * node_len];
+            b[..8].copy_from_slice(&disc);
+            u32_at(&mut b, 48, nodes);
+            b[52..54].copy_from_slice(&1u16.to_le_bytes());
+            b[54..56].copy_from_slice(&1u16.to_le_bytes());
+            u32_at(&mut b, 56, nodes);
+            u32_at(&mut b, 60, nodes + 1);
+            u32_at(&mut b, 64, nodes + 1);
+            u32_at(&mut b, 80, root);
+            b
+        };
+        // GTI: one hot trader (node #1), quote collateral 1,000.
+        let hot = solana_pubkey::Pubkey::new_from_array([10; 32]);
+        let mut gti = tree(PhoenixAccount::GlobalTraderIndexHeader.discriminant(), 1, 64, 1);
+        gti[112..144].copy_from_slice(hot.as_ref());
+        u64_at(&mut gti, 144, 1_000);
+        // ATB, trader #1: perp 42 (short 5, virtual quote +10), perp 43 (empty),
+        // native SOL 100 lamports; trader #2: perp 42 (must not count).
+        let nodes = [
+            // left, right, parent, trader, asset
+            (0, 0, 2, 1, 42),
+            (1, 3, 0, 1, 43),
+            (0, 4, 2, 1, NATIVE_SOL_ASSET_INDEX),
+            (0, 0, 3, 2, 42),
+        ];
+        let mut atb = tree(PhoenixAccount::ActiveTraderBufferHeader.discriminant(), 4, 88, 2);
+        for (i, (l, r, p, t, a)) in nodes.into_iter().enumerate() {
+            let n = 96 + i * 88;
+            u32_at(&mut atb, n, l);
+            u32_at(&mut atb, n + 4, r);
+            u32_at(&mut atb, n + 8, p);
+            u32_at(&mut atb, n + 16, t);
+            u32_at(&mut atb, n + 20, a);
+        }
+        let value = |i: usize| 96 + i * 88 + 24;
+        u64_at(&mut atb, value(0), (-5i64) as u64);
+        u64_at(&mut atb, value(0) + 8, 10);
+        u64_at(&mut atb, value(0) + 16, 11);
+        u64_at(&mut atb, value(2), 100);
+        u64_at(&mut atb, value(3), (-7i64) as u64);
+
+        let tier = LeverageTier {
+            upper_bound_size: BaseLots::new(1_000),
+            max_leverage: Constant::new(10),
+            limit_order_risk_factor: BasisPoints::new(10_000),
+        };
+        let risk = |asset_id| AssetRisk {
+            asset_id,
+            mark_price_ticks: 1,
+            tick_size: 1,
+            base_lot_decimals: 0,
+            upnl_risk_factor_bps: 10_000,
+            cumulative_funding_rate: 11,
+            leverage_tiers: LeverageTiers::new_unchecked([tier; 4]),
+        };
+        let sol = SpotRisk {
+            asset_index: NATIVE_SOL_ASSET_INDEX,
+            price_per_base_lot: 10,
+            native_units_per_base_lot: 1,
+            max_global_balance: 1_000,
+            min_margin_discount_bps: 0,
+            max_margin_discount_bps: 0,
+        };
+        let inputs = RiskInputs::from_parts(vec![risk(42), risk(43)], vec![sol]);
+        // Unaligned, as Geyser delivers them.
+        let shift = |b: &[u8]| {
+            let mut s = vec![0u8; b.len() + 1];
+            s[1..].copy_from_slice(b);
+            s
+        };
+        let (gti_s, atb_s) = (shift(&gti), shift(&atb));
+        let gti = GlobalTraderIndex::try_from_account_buffers([&gti_s[1..]]).unwrap();
+        let atb = ActiveTraderBuffer::try_from_account_buffers([&atb_s[1..]]).unwrap();
+        // The same sums as the trader-account test: 1,000 + uPnL 5 + SOL 1,000.
+        assert_eq!(
+            read_hot_margin_state(&gti, &atb, hot.to_bytes(), 42, &inputs).unwrap(),
+            Some(TraderMarginState {
+                effective_collateral: 2_005,
+                position: -5,
+            })
+        );
+        assert_eq!(
+            read_hot_margin_state(&gti, &atb, hot.to_bytes(), 7, &inputs)
+                .unwrap()
+                .unwrap()
+                .position,
+            0
+        );
+        // Not in the GTI: cold, read the trader account instead.
+        let cold = solana_pubkey::Pubkey::new_from_array([11; 32]);
+        assert_eq!(read_hot_margin_state(&gti, &atb, cold.to_bytes(), 42, &inputs).unwrap(), None);
+        // An unknown perp asset is an error.
+        let missing = RiskInputs::from_parts(vec![risk(42)], vec![sol]);
+        assert!(read_hot_margin_state(&gti, &atb, hot.to_bytes(), 42, &missing).is_err());
     }
 
     #[test]

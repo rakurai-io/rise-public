@@ -37,6 +37,7 @@ pub mod discriminants;
 pub mod escrow;
 pub mod global_config;
 pub mod global_trader_index;
+pub mod hot_trader;
 pub mod l2_orderbook;
 pub mod margin_risk;
 pub mod multi_arena;
