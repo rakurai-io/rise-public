@@ -50,6 +50,24 @@ use phoenix_rise_math::{BaseLots, MarketCalculator, QuoteLotsPerBaseLotPerTick, 
 use crate::orderbook::Orderbook;
 use crate::spline_collection::{SplineCollection, TickRegion};
 
+/// Which of the module's rules a build applies. [`Default`] is the documented
+/// algorithm (every step); the other settings exist to compare against
+/// Phoenix's live book where it seems to differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct L2Rules {
+    /// Step 3: a spline crossing the FIFO book takes FIFO liquidity. When
+    /// false the FIFO book is left as it is and crossing spline levels are
+    /// only slid (step 4) and dropped (step 5): what Phoenix's live L2 view
+    /// showed on SOL on 2026-12-04, contrary to its docs.
+    pub splines_take_fifo: bool,
+}
+
+impl Default for L2Rules {
+    fn default() -> Self {
+        Self { splines_take_fifo: true }
+    }
+}
+
 /// Raw aggregated price levels keyed by tick, valued by base lots.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct L2LevelMaps {
@@ -129,7 +147,7 @@ pub fn build_l2_orderbook(
         }
     }
 
-    build_levels(fifo_bids, fifo_asks, ladders)
+    build_levels(fifo_bids, fifo_asks, ladders, L2Rules::default())
 }
 
 /// Builds the L2 level maps from the owned account views, evaluated at
@@ -154,6 +172,19 @@ pub fn build_orderbook_levels_with_capacity(
     orderbook: &crate::owned::Orderbook,
     splines: Option<&crate::owned::SplineCollection>,
     current_slot: u64,
+    capacity: impl FnMut(&crate::owned::Spline) -> crate::owned::SplineRiskCapacity,
+) -> L2LevelMaps {
+    build_orderbook_levels_with_rules(orderbook, splines, current_slot, L2Rules::default(), capacity)
+}
+
+/// [`build_orderbook_levels_with_capacity`] with a choice of rules
+/// ([`L2Rules`]).
+#[cfg(feature = "serde")]
+pub fn build_orderbook_levels_with_rules(
+    orderbook: &crate::owned::Orderbook,
+    splines: Option<&crate::owned::SplineCollection>,
+    current_slot: u64,
+    rules: L2Rules,
     mut capacity: impl FnMut(&crate::owned::Spline) -> crate::owned::SplineRiskCapacity,
 ) -> L2LevelMaps {
     let mut fifo_bids = BTreeMap::new();
@@ -196,7 +227,7 @@ pub fn build_orderbook_levels_with_capacity(
         }
     }
 
-    build_levels(fifo_bids, fifo_asks, ladders)
+    build_levels(fifo_bids, fifo_asks, ladders, rules)
 }
 
 impl L2LevelMaps {
@@ -415,15 +446,19 @@ fn push_region_ticks(
     }
 }
 
-/// Steps 3 to 5 of the module docs: match splines against FIFO, slide crossed
-/// splines, then merge into the FIFO book.
+/// Steps 3 to 5 of the module docs: match splines against FIFO (unless
+/// `rules` turns it off), slide crossed splines, then merge into the FIFO
+/// book.
 fn build_levels(
     mut fifo_bids: BTreeMap<u64, u64>,
     mut fifo_asks: BTreeMap<u64, u64>,
     mut ladders: Vec<SplineLadder>,
+    rules: L2Rules,
 ) -> L2LevelMaps {
-    match_splines_against_fifo(&mut ladders, &mut fifo_asks, true);
-    match_splines_against_fifo(&mut ladders, &mut fifo_bids, false);
+    if rules.splines_take_fifo {
+        match_splines_against_fifo(&mut ladders, &mut fifo_asks, true);
+        match_splines_against_fifo(&mut ladders, &mut fifo_bids, false);
+    }
     // What the FIFO takes used up is no longer shown (risk caps).
     for ladder in &mut ladders {
         trim_to_risk(&mut ladder.bids, ladder.bid_risk);
@@ -789,7 +824,7 @@ mod tests {
         assert_eq!(ladders[0].asks, vec![tick(98, 0, 2), tick(99, 5, 0)]);
 
         // The 2 hidden lots left at 98 are not shown.
-        let out = build_levels(BTreeMap::new(), BTreeMap::new(), ladders);
+        let out = build_levels(BTreeMap::new(), BTreeMap::new(), ladders, L2Rules::default());
         assert_eq!(out.asks, map(&[(99, 5)]));
     }
 
@@ -873,10 +908,37 @@ mod tests {
         // Spline ask 101 (2 lots, no hidden size) takes 2 of the FIFO bid's 3 at
         // 102 and is used up; the FIFO bid keeps 1.
         let ladders = vec![ladder(&[(98, 5)], &[(101, 2), (103, 4)])];
-        let out = build_levels(map(&[(102, 3), (97, 1)]), map(&[(104, 6)]), ladders);
+        let out = build_levels(map(&[(102, 3), (97, 1)]), map(&[(104, 6)]), ladders, L2Rules::default());
         assert_eq!(out.bids, map(&[(102, 1), (98, 5), (97, 1)]));
         // Spline ask 103 is above the best FIFO bid (102), so it stays.
         assert_eq!(out.asks, map(&[(103, 4), (104, 6)]));
+    }
+
+    #[test]
+    fn without_step_3_fifo_is_kept_and_crossing_splines_dropped() {
+        // As above, but splines don't take FIFO: the FIFO bid keeps all 3 at
+        // 102 and the spline ask 101 (<= 102) is not shown.
+        let ladders = vec![ladder(&[(98, 5)], &[(101, 2), (103, 4)])];
+        let rules = L2Rules { splines_take_fifo: false };
+        let out = build_levels(map(&[(102, 3), (97, 1)]), map(&[(104, 6)]), ladders, rules);
+        assert_eq!(out.bids, map(&[(102, 3), (98, 5), (97, 1)]));
+        assert_eq!(out.asks, map(&[(103, 4), (104, 6)]));
+    }
+
+    #[test]
+    fn without_step_3_crossing_splines_still_slide() {
+        // Spline A: bid 101 (10), ask 102 (10). Spline B: bid 103 (4), ask 100 (6).
+        // FIFO ask 102 (3) is not taken. The splines slide to (101, 102) as in
+        // the full pipeline, but with B's whole 4: bids 101:14; then spline
+        // levels at or above the FIFO ask 102 would be dropped (none here).
+        let ladders = vec![
+            ladder(&[(101, 10)], &[(102, 10)]),
+            ladder(&[(103, 4)], &[(100, 6)]),
+        ];
+        let rules = L2Rules { splines_take_fifo: false };
+        let out = build_levels(BTreeMap::new(), map(&[(102, 3)]), ladders, rules);
+        assert_eq!(out.bids, map(&[(101, 14)]));
+        assert_eq!(out.asks, map(&[(102, 19)]));
     }
 
     #[test]
@@ -890,7 +952,7 @@ mod tests {
             ladder(&[(101, 10)], &[(102, 10)]),
             ladder(&[(103, 4)], &[(100, 6)]),
         ];
-        let out = build_levels(BTreeMap::new(), map(&[(102, 3)]), ladders);
+        let out = build_levels(BTreeMap::new(), map(&[(102, 3)]), ladders, L2Rules::default());
         assert_eq!(out.bids, map(&[(101, 11)]));
         assert_eq!(out.asks, map(&[(102, 16)]));
     }
@@ -938,7 +1000,7 @@ mod tests {
         assert_eq!(fifo_bids, map(&[(98, 8)]));
         assert_eq!(l.ask_risk, 0);
         // Nothing left to show.
-        let out = build_levels(BTreeMap::new(), BTreeMap::new(), vec![l]);
+        let out = build_levels(BTreeMap::new(), BTreeMap::new(), vec![l], L2Rules::default());
         assert!(out.asks.is_empty());
     }
 
@@ -951,7 +1013,7 @@ mod tests {
             bid_risk: UNLIMITED,
             ask_risk: 10,
         };
-        let out = build_levels(map(&[(98, 3)]), BTreeMap::new(), vec![l]);
+        let out = build_levels(map(&[(98, 3)]), BTreeMap::new(), vec![l], L2Rules::default());
         assert!(out.bids.is_empty());
         assert_eq!(out.asks, map(&[(99, 5), (100, 2)]));
     }
